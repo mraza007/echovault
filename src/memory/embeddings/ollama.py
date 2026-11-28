@@ -29,11 +29,32 @@ class OllamaEmbedding(EmbeddingProvider):
         self.model = model
         self.base_url = base_url
 
+    # Embedding models have a fixed context window (nomic-embed-text: 2048 tokens)
+    # and Ollama rejects longer input with HTTP 500 instead of truncating. Losing the
+    # vector makes the memory invisible to semantic search, and inside `memory reindex`
+    # a single raise aborts the whole rebuild, so shrink the prompt and retry instead.
+    SHRINK_ATTEMPTS = 8
+    SHRINK_FACTOR = 0.8
+    SHRINK_FLOOR = 200
+
     def embed(self, text: str) -> list[float]:
-        resp = httpx.post(
-            f"{self.base_url}/api/embeddings",
-            json={"model": self.model, "prompt": text},
-            timeout=30.0,
+        prompt = text
+        for _ in range(self.SHRINK_ATTEMPTS):
+            resp = httpx.post(
+                f"{self.base_url}/api/embeddings",
+                json={"model": self.model, "prompt": prompt},
+                timeout=30.0,
+            )
+            if (
+                resp.status_code == 500
+                and "context length" in resp.text
+                and len(prompt) > self.SHRINK_FLOOR
+            ):
+                prompt = prompt[: int(len(prompt) * self.SHRINK_FACTOR)]
+                continue
+            resp.raise_for_status()
+            return resp.json()["embedding"]
+        raise RuntimeError(
+            f"{self.model} rejected the input as too long even after "
+            f"{self.SHRINK_ATTEMPTS} shrink attempts"
         )
-        resp.raise_for_status()
-        return resp.json()["embedding"]
